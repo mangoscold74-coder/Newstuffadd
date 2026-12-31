@@ -1,0 +1,632 @@
+<roblox version="4">
+<Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string><bool name="LoadStringEnabled">true</bool></Properties>
+<Item class="Script"><Properties><string name="Name">EditorServer</string><ProtectedString name="Source"><![CDATA[
+local RS, IS = game:GetService("ReplicatedStorage"), game:GetService("InsertService")
+local Players, Run = game:GetService("Players"), game:GetService("RunService")
+local store; pcall(function() store = game:GetService("DataStoreService"):GetDataStore("StudioMobileV1") end)
+Players.CharacterAutoLoads = false
+local remote = Instance.new("RemoteFunction") remote.Name = "Edit" remote.Parent = RS
+local template = workspace:WaitForChild("Build"):Clone() workspace.Build:Destroy()
+local S, nextId, slots, LIMIT = {}, 0, {}, 7800
+local function tag(o, parent) nextId += 1 o:SetAttribute("Id", nextId) o.Parent = parent return o end
+local function parts(o) local t = {} if o:IsA("BasePart") then t[1] = o end
+	for _,d in o:GetDescendants() do if d:IsA("BasePart") then table.insert(t,d) end end return t end
+local function make(shape, pos, parent)
+	local p = Instance.new(shape == "Wedge" and "WedgePart" or shape == "SpawnLocation" and shape or "Part")
+	if shape == "Ball" or shape == "Cylinder" then p.Shape = Enum.PartType[shape] end
+	p.Name = shape == "Block" and "Part" or shape
+	p.Size = shape == "SpawnLocation" and Vector3.new(8,1,8) or Vector3.new(4,4,4)
+	p.Position, p.Anchored = pos, true
+	return tag(p, parent)
+end
+local function asset(id)
+	local ok, model = pcall(IS.LoadAsset, IS, id) if not ok then return end
+	for _,d in model:GetDescendants() do
+		if d:IsA("LuaSourceContainer") then d:Destroy() elseif d:IsA("BasePart") then d.Anchored = true end
+	end
+	model.Name = "Asset "..id model:SetAttribute("Asset", id) return model
+end
+-- saving (positions are stored relative to the player's plot)
+local function pack(folder, origin)
+	local list = {}
+	for _,o in folder:GetChildren() do
+		local e = {c=o.ClassName, n=o.Name, id=o:GetAttribute("Asset")}
+		if o:IsA("PVInstance") and (e.id or o:IsA("BasePart")) then e.cf = {(o:GetPivot() - origin):GetComponents()} end
+		if o:IsA("BasePart") then
+			e.s = {o.Size.X,o.Size.Y,o.Size.Z} e.col = o.Color:ToHex() e.m = o.Material.Name
+			e.t, e.r, e.a, e.cc, e.lk = o.Transparency, o.Reflectance, o.Anchored, o.CanCollide, o.Locked
+			if o:IsA("Part") then e.sh = o.Shape.Name end
+		end
+		if o:GetAttribute("IsScript") then e.v = o.Value end
+		if not e.id then e.k = pack(o, origin) end
+		table.insert(list, e)
+	end
+	return list
+end
+local function unpackList(list, parent, origin)
+	for _,e in list do
+		local o
+		if e.id then o = asset(e.id) else local ok, r = pcall(Instance.new, e.c) o = ok and r end
+		if not o then continue end
+		o.Name = e.n
+		if o:IsA("BasePart") then
+			if e.sh then o.Shape = Enum.PartType[e.sh] end
+			o.Size = Vector3.new(table.unpack(e.s)) o.Color = Color3.fromHex(e.col) o.Material = Enum.Material[e.m]
+			o.Transparency, o.Reflectance, o.Anchored, o.CanCollide, o.Locked = e.t, e.r, e.a, e.cc, e.lk
+		end
+		if e.cf then o:PivotTo(CFrame.new(table.unpack(e.cf)) + origin) end
+		if e.v then o:SetAttribute("IsScript", true) o.Value = e.v end
+		tag(o, parent)
+		if e.k then unpackList(e.k, o, origin) end
+	end
+end
+local function snap(b) local t = {} for _,c in b:GetChildren() do table.insert(t, c:Clone()) end return t end
+local function load(b, t) b:ClearAllChildren() for _,c in t do c:Clone().Parent = b end end
+local function save(p)
+	local s = S[p] if not (s and s.canSave and store) then return false end
+	local b = s.build
+	if s.saved then b = Instance.new("Folder") load(b, s.saved) end
+	return (pcall(store.SetAsync, store, "u"..p.UserId, pack(b, s.origin)))
+end
+local function join(p)
+	local slot = 0 while slots[slot] do slot += 1 end slots[slot] = p
+	local b = Instance.new("Folder") b.Name = "Build_"..p.UserId
+	local origin = Vector3.new(slot*3000, 0, 0)
+	local s = {build=b, origin=origin, slot=slot, undo={}, redo={}, threads={}} S[p] = s
+	local ok, data = false, nil
+	if store then ok, data = pcall(store.GetAsync, store, "u"..p.UserId) end
+	s.canSave = ok
+	if data then unpackList(data, b, origin) else
+		for _,c in template:GetChildren() do local n = c:Clone() n:PivotTo(n:GetPivot() + origin) tag(n, b) end
+	end
+	b:SetAttribute("Origin", origin) b.Parent = workspace
+end
+Players.PlayerAdded:Connect(join) for _,p in Players:GetPlayers() do task.spawn(join, p) end
+Players.PlayerRemoving:Connect(function(p)
+	local s = S[p] if not s then return end
+	save(p) for _,t in s.threads do pcall(task.cancel, t) end
+	s.build:Destroy() slots[s.slot] = nil S[p] = nil
+end)
+game:BindToClose(function() for p in S do save(p) end end)
+
+local allowed = {Name="string",Color="Color3",Material="EnumItem",Transparency="number",Reflectance="number",
+	Anchored="boolean",CanCollide="boolean",CanTouch="boolean",CanQuery="boolean",CastShadow="boolean",Locked="boolean",
+	Massless="boolean",Size="Vector3",Position="Vector3",Orientation="Vector3"}
+
+remote.OnServerInvoke = function(player, op, a, b, c)
+	local s = S[player] if not s then return false, "Loading, try again" end
+	local build = s.build
+	-- code runs on the whole server, so only the game owner may use it
+	local owner = Run:IsStudio() or (game.CreatorType == Enum.CreatorType.User and player.UserId == game.CreatorId)
+	local function run(src, scr)
+		local fn, err = loadstring(src) if not fn then return false, err end
+		setfenv(fn, setmetatable({script=scr, build=build}, {__index=getfenv()}))
+		table.insert(s.threads, task.spawn(fn)) return true
+	end
+	local function record() table.insert(s.undo, snap(build)) if #s.undo > 15 then table.remove(s.undo,1) end table.clear(s.redo) end
+	local function full(extra) return #build:GetDescendants() + (extra or 1) > LIMIT end
+	local function mine(o) return typeof(o) == "Instance" and o:IsDescendantOf(build) end
+	if op == "play" then
+		if s.saved then return true end
+		s.saved = snap(build) player:LoadCharacter()
+		local sp = build:FindFirstChildWhichIsA("SpawnLocation", true)
+		task.wait() player.Character:PivotTo(CFrame.new((sp and sp.Position or s.origin) + Vector3.new(0,5,0)))
+		if owner then for _,d in build:GetDescendants() do if d:GetAttribute("IsScript") then run(d.Value, d) end end end
+		return true
+	elseif op == "stop" then
+		if s.saved then
+			for _,t in s.threads do pcall(task.cancel, t) end table.clear(s.threads)
+			load(build, s.saved) s.saved = nil if player.Character then player.Character:Destroy() end
+		end
+		return true
+	end
+	if s.saved then return false, "Press Stop to edit" end
+	if op == "save" then
+		if s.lastSave and os.clock() - s.lastSave < 7 then return false, "Wait a few seconds" end
+		s.lastSave = os.clock()
+		if save(player) then return true end return false, "Save failed: publish and enable API Services"
+	elseif op == "undo" or op == "redo" then
+		local from, to = op == "undo" and s.undo or s.redo, op == "undo" and s.redo or s.undo
+		local state = table.remove(from) if not state then return false, "Nothing to "..op end
+		table.insert(to, snap(build)) load(build, state) return true
+	elseif op == "add" then
+		if full() then return false, "Object limit reached" end
+		record() return true, make(tostring(a), typeof(b) == "Vector3" and b or s.origin, build)
+	elseif op == "new" then
+		local ok = {Folder=1,Model=1,Script=1,PointLight=1,Fire=1,Smoke=1,Sparkles=1,Part=1,SpawnLocation=1}
+		if not ok[a] or not (b == build or mine(b)) or full() then return false, "Can't add there" end
+		if a == "Script" and not owner then return false, "Scripts are for the game owner only" end
+		record()
+		if a == "Part" or a == "SpawnLocation" then return true, make(a, s.origin + Vector3.new(0,4,0), b) end
+		local o = Instance.new(a == "Script" and "StringValue" or a) o.Name = a
+		if a == "Script" then o:SetAttribute("IsScript", true) o.Value = 'print("Hello")' end
+		return true, tag(o, b)
+	elseif op == "run" then
+		if not owner then return false, "Code is for the game owner only" end
+		record() return run(tostring(a), b)
+	elseif op == "insert" then
+		local id = tonumber(a) if not id or typeof(b) ~= "Vector3" then return false, "Type a number ID" end
+		local model = asset(id) if not model then return false, "Roblox blocked this ID" end
+		if #parts(model) == 0 or full(#model:GetDescendants()) then model:Destroy() return false, "No parts, or too big" end
+		record() model:PivotTo(CFrame.new(b + Vector3.new(0, model:GetExtentsSize().Y/2, 0)))
+		return true, tag(model, build)
+	elseif op == "plugin" then
+		record()
+		for _,p in parts(build) do
+			if p.Locked then continue end
+			if a == "anchor" then p.Anchored = true
+			elseif a == "unanchor" then p.Anchored = false
+			elseif a == "rainbow" then p.Color = Color3.fromHSV(math.random(), .8, .9)
+			elseif a == "collide" then p.CanCollide = true end
+		end
+		return true
+	end
+	if not mine(a) then return false, "Select something first" end
+	if op == "source" and owner and a:GetAttribute("IsScript") then record() a.Value = tostring(b)
+	elseif op == "set" and allowed[b] and typeof(c) == allowed[b] then
+		record()
+		if b == "Name" then a.Name = c:sub(1,50)
+		elseif b == "Position" and a:IsA("PVInstance") then a:PivotTo(a:GetPivot().Rotation + c)
+		elseif b == "Orientation" and a:IsA("PVInstance") then a:PivotTo(CFrame.new(a:GetPivot().Position) * CFrame.fromOrientation(math.rad(c.X), math.rad(c.Y), math.rad(c.Z)))
+		else for _,p in parts(a) do pcall(function() p[b] = c end) end end
+	elseif op == "cf" and typeof(b) == "CFrame" and a:IsA("PVInstance") then
+		record() a:PivotTo(b)
+		if typeof(c) == "Vector3" and a:IsA("BasePart") then a.Size = c end
+	elseif op == "dup" then
+		if full(#a:GetDescendants()+1) then return false, "Object limit reached" end
+		record() local n = a:Clone() if n:IsA("PVInstance") then n:PivotTo(n:GetPivot() + Vector3.new(4,0,0)) end
+		return true, tag(n, a.Parent)
+	elseif op == "del" then record() a:Destroy()
+	else return false, "Not allowed" end
+	return true, a
+end
+]]></ProtectedString></Properties></Item></Item>
+<Item class="StarterPlayer"><Properties><string name="Name">StarterPlayer</string></Properties>
+<Item class="StarterPlayerScripts"><Properties><string name="Name">StarterPlayerScripts</string></Properties>
+<Item class="LocalScript"><Properties><string name="Name">EditorUI</string><ProtectedString name="Source"><![CDATA[
+local Players, UIS = game:GetService("Players"), game:GetService("UserInputService")
+local RunS, Gui = game:GetService("RunService"), game:GetService("GuiService")
+local player, cam = Players.LocalPlayer, workspace.CurrentCamera
+local pg = player:WaitForChild("PlayerGui")
+local remote = game:GetService("ReplicatedStorage"):WaitForChild("Edit")
+local build = workspace:WaitForChild("Build_"..player.UserId, 60)
+pcall(function() game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false) end)
+pg.ScreenOrientation = Enum.ScreenOrientation.LandscapeSensor
+
+local rgb = Color3.fromRGB
+local BG, BAR, SEL, TXT, DIM, BLUE = rgb(31,33,36), rgb(40,42,46), rgb(62,65,71), rgb(232,234,237), rgb(130,134,140), rgb(50,160,230)
+local function new(class, props, parent)
+	local o = Instance.new(class) for k,v in props do o[k] = v end o.Parent = parent return o
+end
+local screen = new("ScreenGui", {Name="Studio", ResetOnSpawn=false, IgnoreGuiInset=true, ZIndexBehavior=Enum.ZIndexBehavior.Sibling}, pg)
+local root = new("Frame", {BackgroundTransparency=1}, screen)
+local scale = new("UIScale", {}, root)
+local function fit() local s = screen.AbsoluteSize if s.Y > 0 then
+	scale.Scale = math.clamp(math.min(s.Y/756, s.X/1100), .4, 1.3)
+	root.Size = UDim2.fromOffset(s.X/scale.Scale, s.Y/scale.Scale) end end
+screen:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit) fit()
+
+local function box(parent, x, y, w, h, color)
+	return new("Frame", {Position=UDim2.new(x[1],x[2],y[1],y[2]), Size=UDim2.new(w[1],w[2],h[1],h[2]),
+		BackgroundColor3=color, BorderSizePixel=0, Active=true}, parent)
+end
+local function text(class, parent, str, x, y, w, h, size)
+	local o = new(class, {Position=UDim2.fromOffset(x,y), Size=UDim2.fromOffset(w,h), Text=str, TextSize=size or 18,
+		Font=Enum.Font.SourceSans, TextColor3=TXT, BackgroundColor3=SEL, BackgroundTransparency=1, BorderSizePixel=0,
+		TextTruncate=Enum.TextTruncate.AtEnd}, parent)
+	new("UICorner", {CornerRadius=UDim.new(0,4)}, o) return o
+end
+local function button(parent, str, x, y, w, h, fn, size)
+	local b = text("TextButton", parent, str, x, y, w, h, size) b.Activated:Connect(fn) return b
+end
+
+local top = box(root, {0,0},{0,0}, {1,0},{0,57}, BG)
+local tabs = box(root, {0,0},{0,57}, {1,0},{0,33}, BAR)
+local ribbon = box(root, {0,0},{0,90}, {1,0},{0,84}, BAR)
+local side = box(root, {1,-442},{0,174}, {0,442},{1,-210}, BG)
+local bottom = box(root, {0,0},{1,-36}, {1,0},{0,36}, BAR)
+local logo = box(top, {0,18},{0,14}, {0,28},{0,28}, BLUE) new("UICorner", {}, logo)
+text("TextLabel", logo, "S", 0,0,28,28, 24).Font = Enum.Font.SourceSansBold
+local title = text("TextLabel", top, "Studio Mobile - Place1", 60,0,320,57, 24)
+title.Font, title.TextXAlignment = Enum.Font.SourceSansSemibold, Enum.TextXAlignment.Left
+local status = text("TextLabel", bottom, "", 340,0,600,36, 17) status.TextColor3 = DIM
+
+local selected, mode, playing, grid = nil, "Select", false, 1
+local outline = new("SelectionBox", {Color3=BLUE, LineThickness=.08}, pg)
+local move = new("Handles", {Style=Enum.HandlesStyle.Movement, Color3=BLUE}, pg)
+local rot = new("ArcHandles", {}, pg)
+local refresh, showTab
+local function call(op, ...)
+	local id = selected and selected:GetAttribute("Id")
+	local ok, res, msg = pcall(remote.InvokeServer, remote, op, ...)
+	if not ok then status.Text = "Server error" return end
+	if not res then status.Text = msg or "" return end
+	status.Text = ""
+	if typeof(msg) == "Instance" then selected = msg
+	elseif op == "undo" or op == "redo" or op == "stop" then
+		task.wait(.2) selected = nil
+		for _,c in build:GetDescendants() do if c:GetAttribute("Id") == id then selected = c end end
+	elseif op == "del" then selected = nil end
+	refresh() return true
+end
+local function main(o) if not o then return end return o:IsA("BasePart") and o or o:FindFirstChildWhichIsA("BasePart", true) end
+local function select(o) selected = o refresh() end
+local function edit(prop, v) if selected then call("set", selected, prop, v) end end
+
+button(top, "↶", -0,0,48,48, function() call("undo") end, 36).Position = UDim2.new(1,-208,0,4)
+button(top, "↷", 0,0,48,48, function() call("redo") end, 36).Position = UDim2.new(1,-158,0,4)
+button(top, "⚙", 0,0,48,48, function() grid = grid == 1 and .25 or grid == .25 and 4 or 1 status.Text = "Snap: "..grid.." studs" end, 32).Position = UDim2.new(1,-102,0,4)
+button(top, "☰", 0,0,48,48, function() side.Visible = not side.Visible end, 32).Position = UDim2.new(1,-52,0,4)
+
+local icons = game:GetService("ReplicatedFirst"):WaitForChild("Icons")
+local function skin(o, name)
+	local v = icons:FindFirstChild(name)
+	if v and v.Value ~= "" then o.Text = "" new("ImageLabel", {Image=v.Value, BackgroundTransparency=1, Size=UDim2.fromScale(1,1), ScaleType=Enum.ScaleType.Fit}, o) end
+end
+for _,b in top:GetChildren() do
+	local n = ({["↶"]="Undo",["↷"]="Redo",["⚙"]="Settings",["☰"]="Menu"})[b:IsA("TextButton") and b.Text or ""]
+	if n then skin(b, n) end
+end
+skin(logo:FindFirstChildWhichIsA("TextLabel"), "Logo")
+local function inset() local x = Gui.TopbarInset.Min.X/scale.Scale + 8 logo.Position = UDim2.fromOffset(x,14) title.Position = UDim2.fromOffset(x+42,0) end
+Gui:GetPropertyChangedSignal("TopbarInset"):Connect(inset) inset()
+
+-- Code editor
+local code = box(root, {0,0},{0,174}, {1,-442},{1,-210}, BG) code.Visible, code.ZIndex = false, 5
+local src = text("TextBox", code, "", 8,48,0,0, 18) src.Size = UDim2.new(1,-16,1,-56)
+src.MultiLine, src.ClearTextOnFocus, src.BackgroundTransparency, src.Font = true, false, 0, Enum.Font.Code
+src.TextXAlignment, src.TextYAlignment, src.TextTruncate = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top, Enum.TextTruncate.None
+src.PlaceholderText = "Paste or type Luau here. Parts live in workspace.Build"
+local editing
+local function openCode(o) editing = o src.Text = o and o.Value or src.Text code.Visible = true end
+button(code, "▶ Run", 8,6,100,36, function() if call("run", src.Text, editing) then status.Text = "Code started" end end)
+button(code, "Save", 116,6,100,36, function() if editing and call("source", editing, src.Text) then status.Text = "Saved" end end)
+button(code, "Close", 224,6,100,36, function() code.Visible = false end)
+
+local menu = box(root, {0,300},{0,190}, {0,220},{0,324}, BAR) menu.Visible, menu.ZIndex = false, 10
+local menuParent
+for i,n in {"Part","SpawnLocation","Model","Folder","Script","PointLight","Fire","Smoke","Sparkles"} do
+	button(menu, n, 0,(i-1)*36,220,36, function() menu.Visible = false call("new", n, menuParent) end)
+end
+
+-- Ribbon
+local colors = {rgb(196,30,30),rgb(20,115,190),rgb(70,170,75),rgb(245,205,48),rgb(218,133,65),rgb(140,80,170),rgb(248,248,248),rgb(30,30,30),rgb(163,162,165)}
+local materials = {"Plastic","SmoothPlastic","Wood","WoodPlanks","Brick","Concrete","Metal","DiamondPlate","Grass","Sand","Ice","Glass","Neon","Marble","Slate","Fabric","ForceField"}
+local function cycle(list, cur) return list[(table.find(list, cur) or 0) % #list + 1] end
+local function spawnPos() local look = cam.CFrame.LookVector
+	local d = look.Y < -.05 and -cam.CFrame.Position.Y/look.Y or 30
+	local p = cam.CFrame.Position + look*math.min(d,80) return Vector3.new(math.round(p.X), 2, math.round(p.Z)) end
+local function add(shape) return function() call("add", shape, spawnPos()) end end
+local function setPlay(on)
+	if on == playing or not call(on and "play" or "stop") then return end
+	playing = on Gui.TouchControlsEnabled = on code.Visible, menu.Visible = false, false
+	cam.CameraType = on and Enum.CameraType.Custom or Enum.CameraType.Scriptable
+	if on then local ch = player.Character or player.CharacterAdded:Wait() cam.CameraSubject = ch:WaitForChild("Humanoid") end
+	side.Visible = not on refresh()
+end
+local function tool(name) return function() mode = name refresh() showTab("HOME") end end
+local function plugin(n) return function() call("plugin", n) end end
+local ribbons = {
+	PLUGINS = {{"💾","Save",function() if call("save") then status.Text = "Saved" end end},{},{"⚓","Anchor all",plugin("anchor")},
+		{"🪂","Unanchor",plugin("unanchor")},{"🌈","Rainbow",plugin("rainbow")},{"🧱","Collide all",plugin("collide")}},
+	HOME = {{"➤","Select",tool("Select")},{"✥","Move",tool("Move")},{"⤢","Scale",tool("Scale")},{"⟳","Rotate",tool("Rotate")},{},
+		{"⬢","Part",add("Block")},{"🎨","Color",function() local p = main(selected) if p then edit("Color", cycle(colors, p.Color)) end end},
+		{"◐","Material",function() local p = main(selected) if p then edit("Material", Enum.Material[cycle(materials, p.Material.Name)]) end end},
+		{"⚓","Anchor",function() local p = main(selected) if p then edit("Anchored", not p.Anchored) end end},{},
+		{"▶","Play",function() setPlay(true) end, rgb(60,190,100)},{"■","Stop",function() setPlay(false) end, rgb(235,85,85)}},
+	MODEL = {{"■","Block",add("Block")},{"●","Ball",add("Ball")},{"◢","Wedge",add("Wedge")},{"⬭","Cylinder",add("Cylinder")},{},
+		{"⧉","Duplicate",function() if selected then call("dup", selected) end end},{"✖","Delete",function() if selected then call("del", selected) end end}},
+	TEST = {{"▶","Play",function() setPlay(true) end, rgb(60,190,100)},{"■","Stop",function() setPlay(false) end, rgb(235,85,85)}},
+	VIEW = {{"☰","Explorer",function() side.Visible = true showTab(nil,"EXPLORER") end},{"≡","Properties",function() side.Visible = true showTab(nil,"PROPERTIES") end},
+		{"▣","Toolbox",function() side.Visible = true showTab(nil,"TOOLBOX") end},{"⛶","Full view",function() side.Visible = not side.Visible end}},
+}
+
+-- Side panel
+local heads, pages = {}, {}
+for i,n in {"EXPLORER","PROPERTIES","TOOLBOX"} do
+	heads[n] = button(side, n, (i-1)*147,0,147,36, function() showTab(nil,n) end)
+	new("Frame", {Name="Line", Size=UDim2.new(1,0,0,3), Position=UDim2.new(0,0,1,-3), BackgroundColor3=BLUE, BorderSizePixel=0}, heads[n])
+	pages[n] = new("ScrollingFrame", {Position=UDim2.fromOffset(0,42), Size=UDim2.new(1,0,1,-42), BackgroundTransparency=1,
+		BorderSizePixel=0, ScrollBarThickness=6, CanvasSize=UDim2.new(), AutomaticCanvasSize=Enum.AutomaticSize.Y}, side)
+	new("UIListLayout", {SortOrder=Enum.SortOrder.LayoutOrder}, pages[n])
+end
+local currentTab
+showTab = function(tab, page)
+	if tab and tab ~= currentTab then currentTab = tab
+		ribbon:ClearAllChildren() local x = 11
+		for _,t in ribbons[tab] do
+			if not t[1] then box(ribbon, {0,x+6},{0,9}, {0,2},{0,66}, SEL) x += 18 continue end
+			local b = button(ribbon, "", x,7,66,70, t[3]) b.Name = t[2]
+			local ic = text("TextLabel", b, t[1], 0,4,66,38, 36) if t[4] then ic.TextColor3 = t[4] end skin(ic, t[2])
+			text("TextLabel", b, t[2], 0,44,66,22) x += 68
+		end
+		for _,b in tabs:GetChildren() do if b:IsA("TextButton") then b.BackgroundTransparency = b.Name == tab and 0 or 1 end end
+	end
+	for _,b in ribbon:GetChildren() do if b:IsA("TextButton") then b.BackgroundTransparency = b.Name == mode and 0 or 1 end end
+	if page then local s = side:FindFirstChildOfClass("TextBox") if s then s.Visible = page == "EXPLORER" end for n,p in pages do p.Visible = n == page heads[n].Line.Visible = n == page end end
+end
+for i,n in {"HOME","MODEL","TEST","VIEW","PLUGINS"} do
+	button(tabs, n, (i-1)*80,0,80,33, function() showTab(n) end).Name = n
+end
+
+-- Explorer
+local search = text("TextBox", side, "", 8,42,426,32, 18) search.BackgroundTransparency, search.PlaceholderText = 0, "🔍 Search Explorer..."
+search.ClearTextOnFocus = false
+pages.EXPLORER.Position, pages.EXPLORER.Size = UDim2.fromOffset(0,80), UDim2.new(1,0,1,-80)
+local function filter()
+	local q = search.Text:lower()
+	for _,r in pages.EXPLORER:GetChildren() do if r:IsA("Frame") then r.Visible = r.Name:lower():find(q, 1, true) ~= nil end end
+end
+search:GetPropertyChangedSignal("Text"):Connect(filter)
+local open = {Workspace=true}
+local order = 0
+local function row(parent, h)
+	order += 1 return new("Frame", {Size=UDim2.new(1,-8,0,h), BackgroundTransparency=1, LayoutOrder=order}, parent)
+end
+local function node(name, ic, depth, kids, obj, iconName)
+	local r = row(pages.EXPLORER, 30) r.Name = name
+	local x = 8 + depth*22
+	local key = obj or name
+	if kids then button(r, open[key] and "▼" or "▶", x,0,24,30, function() open[key] = not open[key] refresh() end, 13) end
+	skin(text("TextLabel", r, ic, x+26,3,24,24), iconName or name)
+	local b = button(r, name, x+56,0,330-depth*22,30, function() if obj then select(obj) if obj:GetAttribute("IsScript") then openCode(obj) end end end, 19)
+	b.TextXAlignment = Enum.TextXAlignment.Left
+	if obj and obj == selected then b.BackgroundTransparency = 0 end
+	if obj or name == "Workspace" then button(r, "+", 394,0,30,30, function() menuParent = obj or build menu.Visible = not menu.Visible end, 24) end
+end
+local function tree(parent, depth)
+	for _,c in parent:GetChildren() do
+		if not c:GetAttribute("Id") then continue end
+		local n = c:GetAttribute("IsScript") and "Script" or c:IsA("BasePart") and "Part" or "Folder"
+		node(c.Name, n == "Script" and "📜" or n == "Part" and "⬢" or "📁", depth, #c:GetChildren() > 0, c, n)
+		if open[c] then tree(c, depth+1) end
+	end
+end
+local services = {{"Workspace","🌍"},{"Players","👥"},{"Lighting","💡"},{"MaterialService","◐"},{"NetworkClient","🔗"},{"ReplicatedFirst","⇄"},
+	{"ReplicatedStorage","📦"},{"ServerScriptService","📜"},{"ServerStorage","🗄"},{"StarterGui","🖼"},{"StarterPack","🎒"},{"StarterPlayer","🏃"},{"Teams","🚩"},{"SoundService","🔊"},{"TextChatService","💬"}}
+local function explorer()
+	for _,s in services do
+		node(s[1], s[2], 0, true)
+		if open[s[1]] then
+			if s[1] == "Workspace" then tree(build, 1)
+			elseif s[1] == "StarterPlayer" then node("StarterCharacterScripts","📁",1,true) node("StarterPlayerScripts","📁",1,true)
+			elseif s[1] == "Players" then node(player.Name,"👤",1) end
+		end
+	end
+end
+
+-- Properties
+local function input(parent, value, x, w, done)
+	local t = text("TextBox", parent, value, x,2,w,28, 17)
+	t.BackgroundTransparency, t.ClearTextOnFocus = 0, false
+	t.FocusLost:Connect(function() if t.Text ~= value then done(t.Text) end end)
+end
+local function prop(name)
+	local r = row(pages.PROPERTIES, 32)
+	text("TextLabel", r, name, 14,0,150,32).TextXAlignment = Enum.TextXAlignment.Left return r
+end
+local function fmt(n) return tostring(math.round(n*100)/100) end
+local function properties()
+	local p = main(selected)
+	if not p then text("TextLabel", row(pages.PROPERTIES,60), "Tap a part to see its properties", 0,0,420,60) return end
+	local o = selected
+	input(prop("Name"), o.Name, 170,250, function(s) edit("Name", s) end)
+	prop("ClassName  "..o.ClassName)
+	for _,n in {"Position","Orientation","Size"} do
+		if n == "Size" and o:IsA("Model") then continue end
+		local v = n == "Size" and p.Size or n == "Position" and o:GetPivot().Position or Vector3.new(o:GetPivot():ToOrientation()) * (180/math.pi)
+		local r = prop(n) local vals = {v.X, v.Y, v.Z}
+		for i = 1,3 do input(r, fmt(vals[i]), 170+(i-1)*84, 80, function(s)
+			local t = table.clone(vals) t[i] = tonumber(s) or t[i] edit(n, Vector3.new(t[1],t[2],t[3])) end) end
+	end
+	input(prop("Color (R, G, B)"), string.format("%d, %d, %d", p.Color.R*255, p.Color.G*255, p.Color.B*255), 170,250, function(s)
+		local r,g,b = s:match("(%d+)%D+(%d+)%D+(%d+)") if r then edit("Color", rgb(tonumber(r),tonumber(g),tonumber(b))) end end)
+	input(prop("Material"), p.Material.Name, 170,250, function(s)
+		for _,m in Enum.Material:GetEnumItems() do if m.Name:lower() == s:lower() then edit("Material", m) end end end)
+	for _,n in {"Transparency","Reflectance"} do input(prop(n), fmt(p[n]), 170,250, function(s) if tonumber(s) then edit(n, tonumber(s)) end end) end
+	for _,n in {"Anchored","CanCollide","CanTouch","CanQuery","CastShadow","Locked","Massless"} do
+		local b = button(prop(n), p[n] and "☑" or "☐", 170,0,40,32, function() edit(n, not p[n]) end, 24)
+		b.TextColor3 = p[n] and BLUE or DIM
+	end
+end
+
+-- Toolbox
+local tb = row(pages.TOOLBOX, 150)
+local idBox = text("TextBox", tb, "", 10,6,420,40) idBox.BackgroundTransparency, idBox.PlaceholderText = 0, "Enter a model asset ID"
+local ins = button(tb, "Insert model", 10,54,420,40, function()
+	if call("insert", idBox.Text, spawnPos()) then status.Text = "Inserted (scripts removed)" end end)
+ins.BackgroundTransparency, ins.BackgroundColor3 = 0, BLUE
+text("TextLabel", tb, "Models owned by the game owner or Roblox", 10,100,420,40, 16).TextColor3 = DIM
+
+refresh = function()
+	for _,n in {"EXPLORER","PROPERTIES"} do
+		for _,c in pages[n]:GetChildren() do if c:IsA("Frame") then c:Destroy() end end
+	end
+	order = 0 explorer() filter() properties()
+	search.Visible = pages.EXPLORER.Visible
+	local p = not playing and main(selected) or nil
+	outline.Adornee = not playing and selected or nil
+	move.Adornee = (mode == "Move" or mode == "Scale") and p or nil
+	move.Style = mode == "Scale" and Enum.HandlesStyle.Resize or Enum.HandlesStyle.Movement
+	rot.Adornee = mode == "Rotate" and p or nil
+	showTab(currentTab or "HOME")
+end
+
+-- Gizmos
+local start, size0, part0, dragging
+local function begin() if selected then dragging, start, part0 = true, selected:GetPivot(), main(selected) size0 = part0.Size end end
+local function finish() if dragging then dragging = false
+	call("cf", selected, selected:GetPivot(), mode == "Scale" and part0.Size or nil) end end
+move.MouseButton1Down:Connect(begin) rot.MouseButton1Down:Connect(begin)
+move.MouseDrag:Connect(function(face, d)
+	if not dragging then return end
+	d = math.round(d/grid)*grid
+	local n = Vector3.FromNormalId(face)
+	local world = part0.CFrame:VectorToWorldSpace(n)
+	if mode == "Scale" then
+		if not selected:IsA("BasePart") then return end
+		local a = Vector3.new(math.abs(n.X), math.abs(n.Y), math.abs(n.Z))
+		d = math.max(d, .2 - size0:Dot(a))
+		part0.Size = size0 + a*d
+		part0.CFrame = start + world*(d/2)
+	else selected:PivotTo(start + world*d) end
+end)
+rot.MouseDrag:Connect(function(axis, angle)
+	if not dragging then return end
+	angle = math.rad(math.round(math.deg(angle)/15)*15)
+	local a = Vector3.FromAxis(axis)
+	selected:PivotTo(start * CFrame.fromAxisAngle(a, angle))
+end)
+
+-- Camera: drag to look, pinch to zoom, two fingers to pan
+local focus, yaw, pitch, dist = build:GetAttribute("Origin") + Vector3.new(0,2,0), 0, .42, 24
+local touches, lastMid, lastGap = {}, nil, nil
+local function zoom(f) dist = math.clamp(dist*f, 6, 250) end
+UIS.InputBegan:Connect(function(i, ui)
+	if not ui and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1) then touches[i] = i.Position end
+end)
+UIS.InputEnded:Connect(function(i)
+	touches[i] = nil lastGap = nil
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then table.clear(touches) end
+	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then finish() end
+end)
+UIS.InputChanged:Connect(function(i, ui)
+	if i.UserInputType == Enum.UserInputType.MouseWheel then if not ui then zoom(1 - i.Position.Z*.1) end return end
+	local key = i
+	if i.UserInputType == Enum.UserInputType.MouseMovement then for k in touches do if k.UserInputType == Enum.UserInputType.MouseButton1 then key = k end end end
+	if playing or dragging or not touches[key] then return end
+	local delta = i.Position - touches[key] touches[key] = i.Position
+	local list = {} for _,p in touches do table.insert(list, p) end
+	if #list == 1 then
+		yaw -= delta.X*.006 pitch = math.clamp(pitch + delta.Y*.006, -1.4, 1.4)
+	else
+		local mid, gap = (list[1]+list[2])/2, (list[1]-list[2]).Magnitude
+		if lastGap and gap > 0 then
+			zoom(lastGap/gap)
+			local m = mid - lastMid
+			focus += (cam.CFrame.UpVector*m.Y - cam.CFrame.RightVector*m.X) * dist*.0015
+		end
+		lastMid, lastGap = mid, gap
+	end
+end)
+UIS.TouchTapInWorld:Connect(function(pos, ui)
+	if ui or playing or dragging then return end
+	local ray = cam:ViewportPointToRay(pos.X, pos.Y)
+	local params = RaycastParams.new() params.FilterType, params.FilterDescendantsInstances = Enum.RaycastFilterType.Include, {build}
+	local hit = workspace:Raycast(ray.Origin, ray.Direction*1000, params)
+	local o = hit and hit.Instance
+	while o and o.Parent ~= build do o = o.Parent end
+	if o and main(o).Locked then o = nil end
+	select(o)
+end)
+RunS.RenderStepped:Connect(function()
+	if playing then return end
+	cam.CameraType = Enum.CameraType.Scriptable
+	local rotation = CFrame.fromOrientation(-pitch, yaw, 0)
+	cam.CFrame = rotation + focus - rotation.LookVector*dist
+end)
+
+-- Editor thumbstick and finger dragging
+local stick = box(root, {0,30},{1,-220}, {0,150},{0,150}, BAR) stick.BackgroundTransparency = .5
+new("UICorner", {CornerRadius=UDim.new(1,0)}, stick)
+local knob = box(stick, {0,45},{0,45}, {0,60},{0,60}, TXT) knob.Active = false
+new("UICorner", {CornerRadius=UDim.new(1,0)}, knob)
+local stickInput, stickStart, push = nil, nil, Vector2.zero
+stick.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then stickInput, stickStart = i, i.Position end end)
+local dragY
+local function ground(pos) local r = cam:ScreenPointToRay(pos.X, pos.Y) return r.Origin + r.Direction*((dragY - r.Origin.Y)/r.Direction.Y), r end
+local offset
+UIS.InputBegan:Connect(function(i, ui)
+	if ui or playing or dragging or not selected or not (mode == "Select" or mode == "Move") then return end
+	if i.UserInputType ~= Enum.UserInputType.Touch and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+	dragY = 0 local _, r = ground(i.Position)
+	local hit = workspace:Raycast(r.Origin, r.Direction*1000)
+	if hit and (hit.Instance == selected or hit.Instance:IsDescendantOf(selected)) and not hit.Instance.Locked then
+		begin() dragY = hit.Position.Y offset = start.Position - hit.Position
+	end
+end)
+UIS.InputChanged:Connect(function(i)
+	local mouse = i.UserInputType == Enum.UserInputType.MouseMovement
+	if stickInput and (i == stickInput or mouse) then
+		local d = Vector2.new(i.Position.X - stickStart.X, i.Position.Y - stickStart.Y)/(60*scale.Scale)
+		push = d.Magnitude > 1 and d.Unit or d
+		knob.Position = UDim2.fromOffset(45 + push.X*45, 45 + push.Y*45)
+	elseif offset and dragging and (i.UserInputType == Enum.UserInputType.Touch or mouse) then
+		local p = ground(i.Position) + offset
+		selected:PivotTo(CFrame.new(math.round(p.X/grid)*grid, start.Y, math.round(p.Z/grid)*grid) * start.Rotation)
+	end
+end)
+UIS.InputEnded:Connect(function(i)
+	if i == stickInput or i.UserInputType == Enum.UserInputType.MouseButton1 then stickInput, push = nil, Vector2.zero knob.Position = UDim2.fromOffset(45,45) end
+	offset = nil
+end)
+RunS.RenderStepped:Connect(function(dt)
+	stick.Visible = not playing and not code.Visible
+	if not playing then focus += CFrame.fromOrientation(0,yaw,0):VectorToWorldSpace(Vector3.new(push.X,0,push.Y))*dt*40 end
+end)
+
+-- Bottom bar
+button(bottom, "Script", 6,0,70,36, function() editing = nil code.Visible = not code.Visible end).TextColor3 = DIM
+button(bottom, "Output", 82,0,70,36, function()
+	local log = game:GetService("LogService"):GetLogHistory()
+	status.Text = log[#log] and log[#log].message or "Output is empty" end).TextColor3 = DIM
+button(bottom, "Diagnostics", 158,0,110,36, function()
+	status.Text = string.format("%d objects, %d FPS", #build:GetChildren(), math.round(1/RunS.RenderStepped:Wait())) end).TextColor3 = DIM
+
+Gui.TouchControlsEnabled = false
+showTab("HOME", "EXPLORER")
+task.wait(1) refresh()
+]]></ProtectedString></Properties></Item></Item></Item>
+<Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties><Item class="Folder"><Properties><string name="Name">Build</string></Properties><Item class="Part"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><bool name="Locked">true</bool><CoordinateFrame name="CFrame"><X>0</X><Y>-8</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>2048</X><Y>16</Y><Z>2048</Z></Vector3><Color3uint8 name="Color3uint8">4284177243</Color3uint8></Properties></Item>
+<Item class="SpawnLocation"><Properties><string name="Name">SpawnLocation</string><bool name="Anchored">true</bool><bool name="Locked">false</bool><CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>12</X><Y>1</Y><Z>12</Z></Vector3><Color3uint8 name="Color3uint8">4288914085</Color3uint8></Properties></Item>
+</Item>
+</Item>
+<Item class="ReplicatedFirst"><Properties><string name="Name">ReplicatedFirst</string></Properties><Item class="Folder"><Properties><string name="Name">Icons</string></Properties><Item class="StringValue"><Properties><string name="Name">Logo</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Undo</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Redo</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Settings</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Menu</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Select</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Move</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Scale</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Rotate</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Part</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Color</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Material</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Anchor</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Play</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Stop</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Block</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Ball</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Wedge</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Cylinder</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Duplicate</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Delete</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Explorer</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Properties</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Toolbox</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Script</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Folder</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Workspace</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Players</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Lighting</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">MaterialService</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">NetworkClient</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">ReplicatedFirst</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">ReplicatedStorage</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">ServerScriptService</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">ServerStorage</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">StarterGui</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">StarterPack</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">StarterPlayer</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Teams</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">SoundService</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">TextChatService</string><string name="Value"></string></Properties></Item>
+<Item class="StringValue"><Properties><string name="Name">Full view</string><string name="Value"></string></Properties></Item>
+</Item>
+</Item>
+<Item class="ReplicatedStorage"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="Folder"><Properties><string name="Name">Templates</string></Properties><Item class="Part"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><bool name="Locked">true</bool><CoordinateFrame name="CFrame"><X>0</X><Y>-8</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>2048</X><Y>16</Y><Z>2048</Z></Vector3><Color3uint8 name="Color3uint8">4284177243</Color3uint8></Properties></Item>
+<Item class="SpawnLocation"><Properties><string name="Name">SpawnLocation</string><bool name="Anchored">true</bool><bool name="Locked">false</bool><CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Vector3 name="size"><X>12</X><Y>1</Y><Z>12</Z></Vector3><Color3uint8 name="Color3uint8">4288914085</Color3uint8></Properties></Item>
+</Item>
+</Item>
+</roblox>
